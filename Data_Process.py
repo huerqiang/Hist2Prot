@@ -9,6 +9,10 @@ import random
 from skimage import io
 
 
+CELL_DIAMETER = 32
+NEIGHBOR_RADIUS = 50
+
+
 def fix_seed(seed=2024):
     random.seed(seed)
     np.random.seed(seed)
@@ -36,19 +40,6 @@ def quality_control_tile(patch, thr=0.8):
     gray = patch.mean(axis=2)
     white_ratio = np.mean(gray > 240)
     return white_ratio < thr
-
-
-fix_seed(2024)
-
-OUT_FOLDER = "/path/to/data"
-CELL_DIAMETER = 32
-NEIGHBOR_RADIUS = 50
-
-Path(f"{OUT_FOLDER}/Process/image_features").mkdir(parents=True, exist_ok=True)
-Path(f"{OUT_FOLDER}/Process/topology_features").mkdir(parents=True, exist_ok=True)
-Path(f"{OUT_FOLDER}/Process/inputX_protein").mkdir(parents=True, exist_ok=True)
-
-SAMPLES = [f.replace(".tif", "") for f in os.listdir(f"{OUT_FOLDER}/Process/images") if f.endswith(".tif")]
 
 
 def load_hovernet_seg(path):
@@ -130,33 +121,83 @@ def build_neighbor_labels(df, coords, radius=50):
         labels[cid] = mapping.get((cur, maj), 6 if df.loc[cid,"region_type"]=="core" else 7)
     return labels
 
-# =============================
-# mian
-# =============================
 
-for sample in tqdm(SAMPLES):
-    img = io.imread(f"{OUT_FOLDER}/Process/images/{sample}.tif")
-    seg = load_hovernet_seg(f"{OUT_FOLDER}/Process/hovernet_seg/{sample}.npy")
-    df = pd.read_csv(f"{OUT_FOLDER}/Process/csv/{sample}.csv", index_col=0)
+def run_preprocess(out_folder: str):
+    """
+    Input data:
+        {out_folder}/Process/images/{sample}.tif
+        {out_folder}/Process/hovernet_seg/{sample}.npy
+        {out_folder}/Process/csv/{sample}.csv
+    To:
+        {out_folder}/Process/image_features/{sample}/{cell_id}.npy
+        {out_folder}/Process/topology_features/{sample}_topo.npy
+        {out_folder}/Process/topology_features/{sample}_edge.npy
+    """
+    fix_seed(2024)
 
-    cell_feats, coords = extract_cell_features(img, seg)
+    out_folder = str(out_folder)
+    proc_dir = Path(out_folder) / "Process"
 
-    # 保存 cell image
-    feat_dir = f"{OUT_FOLDER}/Process/image_features/{sample}"
-    Path(feat_dir).mkdir(exist_ok=True)
-    for cid, feat in cell_feats.items():
-        np.save(f"{feat_dir}/{cid}.npy", feat)
+    (proc_dir / "image_features").mkdir(parents=True, exist_ok=True)
+    (proc_dir / "topology_features").mkdir(parents=True, exist_ok=True)
+    (proc_dir / "inputX_protein").mkdir(parents=True, exist_ok=True)
 
-    topo_feat, edge_index = build_topology_features(coords, df.cell_type.to_dict())
-    np.save(f"{OUT_FOLDER}/Process/topology_features/{sample}_topo.npy", topo_feat)
-    np.save(f"{OUT_FOLDER}/Process/topology_features/{sample}_edge.npy", edge_index)
+    samples = [
+        f.replace(".tif", "")
+        for f in os.listdir(proc_dir / "images")
+        if f.endswith(".tif")
+    ]
 
-    neighbor_label = build_neighbor_labels(df, coords)
-    df["neighbor_label"] = df.index.map(neighbor_label)
+    for sample in tqdm(samples):
+        img = io.imread(proc_dir / "images" / f"{sample}.tif")
+        seg = load_hovernet_seg(proc_dir / "hovernet_seg" / f"{sample}.npy")
+        df = pd.read_csv(proc_dir / "csv" / f"{sample}.csv", index_col=0)
 
-    df.to_csv(f"{OUT_FOLDER}/Process/csv/{sample}.csv")
-    df.filter(like="protein").to_pickle(
-        f"{OUT_FOLDER}/Process/inputX_protein/{sample}.pkl"
+        try:
+            df.index = df.index.astype(int)
+        except Exception:
+
+            pass
+
+        cell_feats, coords = extract_cell_features(img, seg)
+
+        
+        df_index_set = set(int(i) for i in df.index)
+        common_ids = [cid for cid in coords.keys() if int(cid) in df_index_set]
+        coords = {cid: coords[cid] for cid in common_ids}
+        cell_feats = {cid: cell_feats[cid] for cid in common_ids}
+        df = df.loc[common_ids]
+
+        # save cell image
+        feat_dir = proc_dir / "image_features" / sample
+        feat_dir.mkdir(exist_ok=True)
+        for cid, feat in cell_feats.items():
+            np.save(feat_dir / f"{cid}.npy", feat)
+
+        cell_types = df.cell_type.to_dict()
+        topo_feat, edge_index = build_topology_features(coords, cell_types)
+        np.save(proc_dir / "topology_features" / f"{sample}_topo.npy", topo_feat)
+        np.save(proc_dir / "topology_features" / f"{sample}_edge.npy", edge_index)
+
+        neighbor_label = build_neighbor_labels(df, coords)
+        df["neighbor_label"] = df.index.map(neighbor_label)
+
+        df.to_csv(proc_dir / "csv" / f"{sample}.csv")
+        df.filter(like="protein").to_pickle(
+            proc_dir / "inputX_protein" / f"{sample}.pkl"
+        )
+
+    print("✅ Data processing done.")
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--out_folder",
+        type=str,
+        required=True,
     )
-
-print("✅ Data processing done.")
+    args = parser.parse_args()
+    run_preprocess(args.out_folder)

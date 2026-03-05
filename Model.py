@@ -1,9 +1,5 @@
-# Model.py
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-import lightning as L
-from torch_geometric.nn import GCNConv
 
 
 class CellEncoderCNN(nn.Module):
@@ -27,17 +23,21 @@ class CellEncoderCNN(nn.Module):
         return self.fc(x)
 
 
-class TopologyGCN(nn.Module):
-    def __init__(self, in_dim, hidden, drop=0.3):
-        super().__init__()
-        self.gcn1 = GCNConv(in_dim, hidden)
-        self.gcn2 = GCNConv(hidden, hidden)
-        self.drop = drop
+class TopologyEncoderMLP(nn.Module):
 
-    def forward(self, x, edge):
-        x = F.relu(self.gcn1(x, edge))
-        x = F.dropout(x, self.drop, self.training)
-        return self.gcn2(x, edge)
+
+    def __init__(self, in_dim: int, hidden: int = 128, drop: float = 0.3):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(in_dim, hidden),
+            nn.ReLU(),
+            nn.Dropout(drop),
+            nn.Linear(hidden, hidden),
+            nn.ReLU(),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
 
 
 class AttentionFusion(nn.Module):
@@ -55,41 +55,42 @@ class AttentionFusion(nn.Module):
         return w[:,0:1]*a + w[:,1:2]*b
 
 
-class Hist2Prot(L.LightningModule):
-    def __init__(self, topo_dim, protein_dim,
-                 n_neigh, n_cell, n_tissue, lr=1e-4):
+class Hist2Prot(nn.Module):
+    def __init__(
+        self,
+        topo_dim: int = 4,
+        protein_dim: int = 15,
+        num_neighbor_types: int = 8,
+        num_cell_types: int = 8,
+        num_tissue_types: int = 4,
+        dropout: float = 0.3,
+    ):
         super().__init__()
-        self.save_hyperparameters()
 
-        self.cell_enc = CellEncoderCNN()
-        self.topo_enc = TopologyGCN(topo_dim, 128)
+        self.cell_enc = CellEncoderCNN(drop=dropout)
+        self.topo_enc = TopologyEncoderMLP(topo_dim, 128, drop=dropout)
         self.fusion = AttentionFusion(128)
 
         self.protein = nn.Linear(128, protein_dim)
-        self.neigh = nn.Linear(128, n_neigh)
-        self.cell = nn.Linear(128, n_cell)
-        self.tissue = nn.Linear(128, n_tissue)
+        self.neigh = nn.Linear(128, num_neighbor_types)
+        self.cell = nn.Linear(128, num_cell_types)
+        self.tissue = nn.Linear(128, num_tissue_types)
 
-        self.mse = nn.MSELoss()
-        self.ce = nn.CrossEntropyLoss()
-
-    def forward(self, x_cell, x_topo, edge):
-        hc = self.cell_enc(x_cell)
-        ht = self.topo_enc(x_topo, edge)
+    def forward(self, cell_imgs: torch.Tensor, topo_feat: torch.Tensor):
+        """
+        Args:
+            cell_imgs: [B,3,H,W]
+            topo_feat: [B,topo_dim]
+        Returns:
+            dict with keys: protein, neighbor_logits, cell_logits, tissue_logits
+        """
+        hc = self.cell_enc(cell_imgs)
+        ht = self.topo_enc(topo_feat)
         z = self.fusion(hc, ht)
-        return z
 
-    def training_step(self, b, _):
-        z = self(b["X_cell"], b["X_topo"], b["edge_index"])
-
-        loss = (
-            self.mse(self.protein(z), b["y_protein"]) +
-            self.ce(self.neigh(z), b["y_neighbor"]) +
-            self.ce(self.cell(z), b["y_cell_type"]) +
-            self.ce(self.tissue(z), b["y_tissue_type"])
-        )
-        self.log("train_loss", loss)
-        return loss
-
-    def configure_optimizers(self):
-        return torch.optim.AdamW(self.parameters(), lr=self.hparams.lr)
+        return {
+            "protein": self.protein(z),
+            "neighbor_logits": self.neigh(z),
+            "cell_logits": self.cell(z),
+            "tissue_logits": self.tissue(z),
+        }
